@@ -1,5 +1,6 @@
 import { Context, Effect, Layer, Schema } from 'effect'
 import * as Durable from 'effect-dbos'
+import { pglite } from 'effect-dbos/pglite'
 
 class Store extends Context.Service<Store, { read: (key: string) => number }>()('Store') {}
 class Missing extends Schema.TaggedError<Missing>()('Missing', { key: Schema.String }) {}
@@ -37,3 +38,9 @@ lookup.start(5)
 Durable.step('unchecked', Effect.fail('error'), { success: Schema.Number })
 // @ts-expect-error the step result has to match its schema
 Durable.step('wrong', Effect.succeed(true), { success: Schema.Number })
+
+// PGlite's own options pass through, as a compiled binary needs for its embedded files.
+declare const wasm: WebAssembly.Module
+pglite({ dataDir: '.data', name: 'embedded', applicationVersion: '1', pglite: { pgliteWasmModule: wasm } }, [])
+// @ts-expect-error the data directory is the adapter's own option
+pglite({ dataDir: '.data', name: 'embedded', applicationVersion: '1', pglite: { dataDir: 'other' } }, [])

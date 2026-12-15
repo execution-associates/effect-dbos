@@ -1,7 +1,7 @@
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { PGlite } from '@electric-sql/pglite'
+import { PGlite, type PGliteOptions } from '@electric-sql/pglite'
 import { PGLiteSocketServer } from '@electric-sql/pglite-socket'
 import { Effect } from 'effect'
 import pg from 'pg'
@@ -15,6 +15,12 @@ export function pglite<R>(config: {
   readonly applicationVersion: string
   readonly enablePatching?: boolean
   readonly schedulerPollingIntervalMs?: number
+  /**
+   * Passed to `PGlite.create`. A compiled binary (`bun build --compile`) has no
+   * PGlite files on disk, so it hands over `pgliteWasmModule`,
+   * `initdbWasmModule` and `fsBundle` here.
+   */
+  readonly pglite?: Omit<PGliteOptions, 'dataDir'>
 }, workflows: readonly Definition<R>[], options?: WorkerOptions) {
   return makeLayer(Effect.gen(function* () {
     const host = yield* Effect.acquireRelease(
@@ -22,7 +28,7 @@ export function pglite<R>(config: {
       path => Effect.promise(() => rm(path, { recursive: true, force: true })),
     )
     const db = yield* Effect.acquireRelease(
-      attempt('open PGlite', () => PGlite.create(config.dataDir)),
+      attempt('open PGlite', () => PGlite.create(config.dataDir, config.pglite)),
       db => Effect.promise(() => db.close()),
     )
     yield* Effect.acquireRelease(
