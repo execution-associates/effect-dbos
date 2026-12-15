@@ -17,6 +17,16 @@ const typed: Layer.Layer<Durable.Client, Durable.DurableError, Store> = live
 const program = Effect.flatMap(lookup.start('key'), h => h.result)
 const checked: Effect.Effect<number, Missing | Durable.DurableError, Durable.Client> = program
 
+// StepContext is supplied by the adapter, not by the caller of the step.
+const key: Effect.Effect<string, Durable.DurableError> = Durable.step('key',
+  Effect.map(Durable.StepContext, context => context.idempotencyKey),
+  { success: Schema.String, retry: { maxAttempts: 2 } })
+const queued: Effect.Effect<Durable.Handle<number, Missing>, Durable.DurableError, Durable.Client> =
+  lookup.start('key', { queue: 'jobs' })
+
+// @ts-expect-error a queue name, not a queue declaration, identifies the destination
+lookup.start('key', { queue: Durable.queue('jobs') })
+
 // @ts-expect-error the workflow layer needs Store
 const noServices: Layer.Layer<Durable.Client, Durable.DurableError> = live
 // @ts-expect-error the result retains the declared domain error

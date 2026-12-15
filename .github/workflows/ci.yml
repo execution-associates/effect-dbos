@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run build
+      - run: bun run check
+      - run: node --test test/adapter.test.ts test/boundary.test.ts
+      - name: Check the packed ESM package outside the checkout, without PGlite
+        run: |
+          mkdir "$RUNNER_TEMP/packed" "$RUNNER_TEMP/consumer"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/packed"
+          cp test/types.ts "$RUNNER_TEMP/consumer/"
+          cd "$RUNNER_TEMP/consumer"
+          echo '{"private":true,"type":"module"}' > package.json
+          npm install --ignore-scripts --strict-peer-deps --no-audit --no-fund \
+            "$RUNNER_TEMP"/packed/*.tgz effect@4.2.1 @dbos-inc/dbos-sdk@5.3.0
+          node --input-type=module -e "import 'effect-dbos'"
+          bun -e "import 'effect-dbos'"
+          "$GITHUB_WORKSPACE/node_modules/.bin/tsc" --strict --noEmit --target es2022 \
+            --module nodenext --verbatimModuleSyntax types.ts
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'release'
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/packed/*.tgz
+          if-no-files-found: error
+
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        runtime: [bun, node]
+        database: [pglite, postgres]
+        sdk: ['5.3.0', '5.7.0']
+        exclude:
+          - database: pglite
+            sdk: '5.7.0'
+    services:
+      postgres:
+        image: ${{ matrix.database == 'postgres' && 'postgres:17' || '' }}
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 5s --health-retries 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.24.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Select alternate PostgreSQL SDK without changing the lockfile
+        if: matrix.sdk == '5.7.0'
+        run: bun add --no-save --ignore-scripts @dbos-inc/dbos-sdk@${{ matrix.sdk }}
+      - name: Check SDK version
+        run: test "$(node -p "require('./node_modules/@dbos-inc/dbos-sdk/package.json').version")" = '${{ matrix.sdk }}'
+      - run: bun run build
+      - name: Configure PostgreSQL
+        if: matrix.database == 'postgres'
+        run: echo 'EFFECT_DBOS_TEST_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres' >> "$GITHUB_ENV"
+      - run: ${{ matrix.runtime }} test/integration.ts

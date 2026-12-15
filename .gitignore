@@ -2,3 +2,9 @@ node_modules/
 dist/
 *.tgz
 .data/
+.env
+.env.*
+!.env.example
+coverage/
+*.tsbuildinfo
+npm-debug.log*

@@ -1,9 +1,28 @@
 {
   "name": "effect-dbos",
-  "version": "0.1.0",
-  "private": true,
+  "version": "1.0.0",
+  "description": "Typed, durable Effect workflows on DBOS with PostgreSQL or embedded PGlite",
+  "license": "MIT",
+  "author": "Execution Associates",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/execution-associates/effect-dbos.git"
+  },
+  "homepage": "https://github.com/execution-associates/effect-dbos#readme",
+  "bugs": "https://github.com/execution-associates/effect-dbos/issues",
+  "keywords": ["effect", "dbos", "durable-execution", "workflows", "postgresql", "pglite"],
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "packageManager": "bun@1.4.5",
+  "engines": {
+    "node": ">=24",
+    "bun": ">=1.4.4"
+  },
   "type": "module",
-  "files": ["dist", "README.md"],
+  "types": "./dist/index.d.ts",
+  "files": ["dist", "README.md", "LICENSE"],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -15,13 +34,22 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "check": "tsc --noEmit",
     "test": "bun test",
-    "verify": "bun run build && bun run check && bun test"
+    "test:integration": "bun test/integration.ts",
+    "test:node": "node test/integration.ts",
+    "verify": "bun run build && bun run check && bun test",
+    "bench": "bun test/bench.ts",
+    "bench:node": "node test/bench.ts"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "~1.9.1",
+    "@types/pg": "^8.23.1"
   },
   "peerDependencies": {
-    "@dbos-inc/dbos-sdk": "5.3.0",
+    "@dbos-inc/dbos-sdk": "5.3.0 || 5.7.0",
     "effect": "^4.2.1",
     "@electric-sql/pglite": "0.6.3",
     "@electric-sql/pglite-socket": "0.3.4",
@@ -42,8 +70,9 @@
     "@dbos-inc/dbos-sdk": "5.3.0",
     "@electric-sql/pglite": "0.6.3",
     "@electric-sql/pglite-socket": "0.3.4",
+    "@opentelemetry/sdk-trace-base": "2.12.0",
     "@types/bun": "1.4.5",
-    "@types/pg": "8.23.1",
+    "@types/node": "24.19.5",
     "effect": "4.2.1",
     "pg": "8.23.1",
     "typescript": "7.0.2"

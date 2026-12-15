@@ -1,6 +1,9 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "types": ["node"],
+    "allowImportingTsExtensions": false,
+    "noEmit": false,
     "declaration": true,
     "rootDir": "src",
     "outDir": "dist"
