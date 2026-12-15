@@ -100,7 +100,7 @@ The drain timeout bounds graceful waiting, not process lifetime. A native DBOS s
 
 **Monitoring.** Configure `telemetry: { log: event => console.info(JSON.stringify(event)) }` in the third layer argument. Configure an OpenTelemetry provider before launch or pass its `tracer`; use `tracer: false` for logs only. The adapter records execution attempts, not skipped checkpoint reads. Step spans are children of workflow spans, and the Effect parent span carries the trace context. Events include workflow and step identifiers and status, not payloads. Do not put secrets in names or IDs. The application owns exporter shutdown and DBOS's own logger configuration.
 
-**PGlite.** Pin DBOS **5.3.0**. DBOS 5.7.0 can stall on the single session because a background lock holds a connection. PGlite uses a private Unix socket and one pool connection with LISTEN/NOTIFY disabled. A hard kill can leave a temporary socket directory; a restart uses a fresh one. Do not use a shared PGlite directory across replicas.
+**PGlite.** Pin DBOS **5.3.0**. DBOS 5.7.0 can stall on the single session because a background lock holds a connection. PGlite uses a private Unix socket and one pool connection with LISTEN/NOTIFY disabled. A hard kill can leave a temporary socket directory; a restart uses a fresh one. `pglite({ …, pglite: options })` passes `options` to `PGlite.create`: a `bun build --compile` binary, which has no PGlite files on disk, supplies `pgliteWasmModule`, `initdbWasmModule` and `fsBundle` there. Do not use a shared PGlite directory across replicas.
 
 ## Compatibility and verification
 
