@@ -7,7 +7,8 @@ import {
   wire, WorkflowCancelled, WorkflowConflict, WorkflowNotFound, WorkflowTimeout,
 } from './boundary.js'
 import { type Queue, registerQueues } from './scheduling.js'
-import { observe, type Telemetry, withTelemetry } from './telemetry.js'
+import { registerFleet, type FleetOptions } from './fleet.js'
+import { notify, type LifecycleHook, observe, type Telemetry, withTelemetry } from './telemetry.js'
 
 const maxTimer = 2_147_483_647
 
@@ -124,6 +125,9 @@ export interface Handle<A, E> extends Control {
 export interface StartOptions {
   readonly id?: string
   readonly queue?: string
+  readonly partitionKey?: string
+  readonly priority?: number
+  readonly deduplicationID?: string
   /** DBOS workflow deadline, independent of the calling fiber. */
   readonly timeout?: Duration.Input
 }
@@ -138,6 +142,8 @@ export class Client extends Context.Service<Client, {
   readonly runner: (definition: Definition<unknown>) => Effect.Effect<Runner, DurableError>
   readonly ensureOpen: Effect.Effect<void, DurableError>
   readonly signal: AbortSignal
+  readonly onEvent?: LifecycleHook
+  readonly validateQueue?: (queue: string, partitionKey?: string) => void
 }>()('effect-dbos/Client') {}
 
 async function statusOf(id: string, loadInput: boolean) {
@@ -235,11 +241,18 @@ export function workflow<I, A, E = never, R = never>(name: string, config: Outpu
       const runner = yield* client.runner(definition)
       const started = yield* attempt(`start ${registered}`, async () => {
         if (options?.id?.trim() === '' || options?.queue?.trim() === '') throw new RangeError('Expected a nonempty workflow ID and queue')
+        if (options?.queue) client.validateQueue?.(options.queue, options.partitionKey)
+        if (options?.priority !== undefined && !Number.isSafeInteger(options.priority)) throw new RangeError('Expected integer priority')
+        if (options?.deduplicationID?.trim() === '') throw new RangeError('Expected nonempty deduplication ID')
         return DBOS.startWorkflow(runner, {
+          enqueueOptions: { queuePartitionKey: options?.partitionKey, priority: options?.priority,
+            deduplicationID: options?.deduplicationID },
           workflowID: options?.id, queueName: options?.queue,
           timeoutMS: options?.timeout === undefined ? undefined : milliseconds(options.timeout, 1),
         })(input.encode(value))
       })
+      if (client.onEvent && options?.queue) notify(client.onEvent, { type: 'enqueued', workflowId: started.workflowID,
+        workflowName: registered, queue: options.queue, executorId: DBOS.executorID })
       return handle(started.workflowID, client)
     }),
     get: id => Effect.gen(function* () {
@@ -264,12 +277,14 @@ export interface WorkerOptions {
   readonly queues?: readonly Queue[]
   readonly shutdownTimeout?: Duration.Input
   readonly telemetry?: Telemetry
+  readonly fleet?: FleetOptions
+  readonly onEvent?: LifecycleHook
 }
 
 // All copies of the package in this process must agree on one owner, including during launch and drain.
 const lease = Symbol.for('effect-dbos/worker')
 
-function worker() {
+function worker(options: WorkerOptions) {
   const closed = new AbortController()
   const runners = new Map<Definition<unknown>, Runner>()
   const active = new Set<{ id: string, controller: AbortController, promise: Promise<Schema.Json> }>()
@@ -278,7 +293,16 @@ function worker() {
     ? Effect.fail(new RuntimeError({ operation: 'worker', cause: 'Worker scope is closed' }))
     : Effect.void)
   const client: typeof Client.Service = Client.of({
-    signal: closed.signal, ensureOpen,
+    signal: closed.signal, ensureOpen, onEvent: options.onEvent,
+    validateQueue(name, key) {
+      if (key?.trim() === '') throw new RangeError('Expected nonempty partition key')
+      const queue = options.queues?.find(queue => queue.name === name)
+      if (!queue) return
+      const { partitionConcurrency, partitionWorkerConcurrency, partitionRateLimit } = queue.options
+      if (Boolean(partitionConcurrency || partitionWorkerConcurrency || partitionRateLimit) !== (key !== undefined)) {
+        throw new RangeError(`Queue ${name}: supply a partition key exactly when the queue is partitioned`)
+      }
+    },
     get: id => {
       const handle = control(id, client)
       return Effect.as(handle.status, handle)
@@ -347,12 +371,21 @@ export function makeLayer<R>(
     )
     const settings = yield* config
     if (DBOS.isInitialized()) return yield* Effect.fail(new RuntimeError({ operation: 'configure', cause: 'DBOS already has an active owner' }))
-    const { client, runners, run, shutdown } = worker()
-    const context = withTelemetry(Context.add(yield* Effect.context<R>(), Run, run), options.telemetry)
+    const { client, runners, run, shutdown } = worker(options)
+    const context = withTelemetry(Context.add(yield* Effect.context<R>(), Run, run), options.telemetry, options.onEvent)
+    // DBOS only guards idle connections on pools it owns. A dropped idle
+    // connection on a caller pool without an error listener kills the process.
+    const pool = settings.systemDatabasePool
+    if (pool && !pool.listenerCount('error')) {
+      const warn = () => console.warn('DBOS pool lost an idle connection')
+      pool.on('error', warn)
+      yield* Effect.addFinalizer(() => Effect.sync(() => { pool.off('error', warn) }))
+    }
     yield* Effect.addFinalizer(() => Effect.promise(() => shutdown(timeout)))
     yield* Effect.uninterruptible(attempt('launch', async () => {
       DBOS.setConfig(settings)
       for (const definition of workflows) runners.set(definition, definition.register(context, client))
+      if (options.fleet) registerFleet(settings, options.fleet, options.onEvent)
       registerQueues(options.queues ?? [])
       await DBOS.launch()
     }))
