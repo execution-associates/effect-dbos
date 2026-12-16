@@ -5,6 +5,7 @@ import { Client, workflow, type Workflow } from './durable.js'
 
 // Partitioned queues require a partition key on every enqueue, including cron runs.
 export type QueueOptions = Readonly<Pick<NonNullable<Parameters<typeof DBOS.registerQueue>[1]>,
+  'partitionConcurrency' | 'partitionWorkerConcurrency' | 'partitionRateLimit' |
   'globalConcurrency' | 'workerConcurrency' | 'rateLimit' | 'minPollingIntervalMs' | 'onConflict'>>
 
 export interface Queue {
@@ -23,13 +24,15 @@ export function registerQueues(queues: readonly Queue[]): void {
   for (const { name, options } of queues) {
     if (!name.trim() || names.has(name)) throw new Error('Queue names must be unique and nonempty')
     names.add(name)
-    const { globalConcurrency, workerConcurrency, rateLimit, minPollingIntervalMs } = options
-    for (const limit of [globalConcurrency, workerConcurrency, rateLimit?.limitPerPeriod]) {
+    const { globalConcurrency, workerConcurrency, rateLimit, partitionConcurrency, partitionWorkerConcurrency,
+      partitionRateLimit, minPollingIntervalMs } = options
+    for (const limit of [globalConcurrency, workerConcurrency, rateLimit?.limitPerPeriod,
+      partitionConcurrency, partitionWorkerConcurrency, partitionRateLimit?.limitPerPeriod]) {
       if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
         throw new RangeError(`Queue ${name}: concurrency and rate limits must be positive integers`)
       }
     }
-    for (const period of [rateLimit?.periodSec, minPollingIntervalMs]) {
+    for (const period of [rateLimit?.periodSec, partitionRateLimit?.periodSec, minPollingIntervalMs]) {
       if (period !== undefined && (!Number.isFinite(period) || period <= 0)) {
         throw new RangeError(`Queue ${name}: periods must be finite and positive`)
       }
@@ -76,6 +79,7 @@ export function schedule<C, A, E = never, R = never>(name: string, config: Outpu
     yield* attempt(`schedule ${scheduleName}`, async () => {
       if (!scheduleName.trim()) throw new Error('Schedule name must be nonempty')
       if (options.queue !== undefined && !options.queue.trim()) throw new Error('Queue name must be nonempty')
+      if (options.queue) client.validateQueue?.(options.queue)
       await DBOS.applySchedules([{
         scheduleName,
         // DBOS looks up the registered function by identity; the scheduler ignores its result.

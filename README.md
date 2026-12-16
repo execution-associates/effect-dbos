@@ -19,7 +19,7 @@ bun examples/demo.ts
 
 Both runs print `Answer 42`. Only the first prints `Computing the answer`. The example reuses workflow ID `double-21` and the `.data/` database. Use a new ID for new work, even if the workflow input changes.
 
-To consume the build before it is published, run `npm pack` in the checkout, then install the resulting `effect-dbos-1.0.0.tgz` alongside `effect@4.2.1` and `@dbos-inc/dbos-sdk@5.3.0` in your application. For `effect-dbos/pglite` also install `@electric-sql/pglite@0.6.3`, `@electric-sql/pglite-socket@0.3.4` and `pg@8.23.1`.
+To consume the build before it is published, run `npm pack` in the checkout, then install the resulting `effect-dbos-1.2.0.tgz` alongside `effect@4.2.1` and `@dbos-inc/dbos-sdk@5.3.0` in your application. For `effect-dbos/pglite` also install `@electric-sql/pglite@0.6.3`, `@electric-sql/pglite-socket@0.3.4` and `pg@8.23.1`.
 
 ## A PostgreSQL worker
 
@@ -82,15 +82,39 @@ For example, a new field `currency: Schema.String.pipe(Schema.withDecodingDefaul
 
 ## Coordination
 
-- Register queues with the layer. Worker concurrency is per process, global concurrency is across workers, and a rate limit controls starts in a period. A workflow awaiting a child can occupy a queue slot: do not send its child to the same saturated queue.
+- Register queues with the layer. Worker concurrency is per process, global concurrency is across workers, and a rate limit controls starts in a period. A workflow awaiting a child can occupy a queue slot. Use a separate queue for the child.
+- Both SDK versions support partitions. For example, register `Durable.queue('fetch', { globalConcurrency: 40, workerConcurrency: 8, partitionConcurrency: 2, partitionWorkerConcurrency: 1, partitionRateLimit: { limitPerPeriod: 5, periodSec: 10 } })`. Submit with `fetchPage.start(url, { queue: 'fetch', partitionKey: new URL(url).hostname, priority: 10, deduplicationID: url })`. Any partition limit requires a nonempty key on every submission. Queue-wide limits still apply. The SDK scheduler cannot supply a partition key, so schedule a workflow that submits partitioned children.
+- Lower priority numbers run first (0 to 2147483647, default 0). An active duplicate `deduplicationID` on the same queue fails with `WorkflowConflict`. Include the host in the ID for per-host deduplication. Use a workflow ID for durable replay after completion.
 - `Durable.send(id, codec, value, { topic, idempotencyKey })` sends a message. In the destination workflow use `Durable.receive(codec, { topic, timeout })`. `Durable.setEvent(key, codec, value)` publishes a named value; `Durable.getEvent(id, key, codec, { timeout })` reads it. Receive and get-event return `Option`, distinguishing timeout from a present nullable value.
 - Messages, events and stream items use `{ value: encodedPayload }` on the wire. Use this envelope when interoperating with native DBOS clients. Sending and reading events require a live `Client`; workflows receive it automatically.
 - `Durable.writeStream(key, codec, value)` appends an item. `Durable.closeStream(key)` signals completion. Outside workflows consume `Durable.readStream(id, key, codec, { offset, timeout })` as an Effect `Stream`. The offset is zero-based and inclusive. Save the next offset after processing an item. For consumers that can crash between handling and saving, make processing idempotent too.
-- `Durable.schedule(name, { context, success, execute })` defines a scheduled workflow; `execute` receives `{ scheduledDate, context }`. Register it with the worker, then `yield* digest.apply('daily', { cron: '0 9 * * *', cronTimezone: 'UTC', context: 'org' })` for a definition named `digest` using `Schema.String` context. Schedules persist in DBOS. Choose the time zone explicitly and review the amount of missed work before enabling automatic backfill.
+- `Durable.schedule(name, { context, success, execute })` defines a scheduled workflow; `execute` receives `{ scheduledDate, context }`. Register it with the worker, then `yield* digest.apply('daily', { cron: '0 9 * * *', cronTimezone: 'UTC', context: 'org' })` for a definition named `digest` using `Schema.String` context. Schedules persist in DBOS. Five-field cron has minute resolution. Six fields include seconds (`*/10 * * * * *` runs every ten seconds). Workers sharing a schedule name and database use the same workflow ID for each scheduled instant. The other workers keep scheduling after a worker exits. A tick can be missed during downtime. Choose the time zone explicitly and review the amount of missed work before enabling automatic backfill.
 
 ## Operations
 
-**Recovery.** Set a stable application name and explicit `applicationVersion`. Give every live PostgreSQL worker its own stable `executorID`. Without an external recovery coordinator, restart the failed worker with its previous ID and compatible application version: another live replica does not by itself guarantee recovery. Reusing a live worker's ID can trigger premature recovery. Back up and restore the DBOS system schema with the application data it references.
+### PostgreSQL fleets
+
+Set a stable application name and explicit `applicationVersion`. Give each live worker a unique `executorID`. Without fleet recovery, restart failed workers with their previous IDs and compatible versions. With fleet recovery a replacement can use a fresh ID, such as a Kubernetes pod name.
+
+```ts
+const live = Durable.layer({
+  name: 'lookup', applicationVersion: '1', executorID: process.env.HOSTNAME,
+  systemDatabaseUrl: url, systemDatabasePoolSize: 12,
+}, [find], {
+  queues: [jobs], shutdownTimeout: '15 seconds',
+  fleet: { heartbeat: '5 seconds', deadAfter: '30 seconds', node: process.env.NODE_NAME,
+    metadata: { region: 'west' } },
+  onEvent: event => console.info(JSON.stringify(event)),
+})
+```
+
+Enable `fleet` on every worker. Its defaults are a 5-second heartbeat, a 30-second `deadAfter` and the hostname. Set `deadAfter` to at least two heartbeats and allow for database failover, event loop pauses and graceful drain. A database lease elects one worker per application and version. It expires after `deadAfter`. The leader asks the DBOS executor to recover stale workers' `PENDING` jobs of the same version. DBOS re-enqueues them on their original queue or its internal queue. Takeover time includes the next heartbeat, polling and queue limits. Keep compatible workers and queue registrations running until old work drains.
+
+The layer creates `effect_dbos_executors` and `effect_dbos_leases` in the DBOS schema. With `runMigrations: false`, first launch a migration-enabled fleet worker and grant the serving role select, insert and update on both tables. Retain executor rows while they own pending work. Back up the system schema with the data it references.
+
+**Split brain.** An isolated worker can still be running when its lease or heartbeat expires. DBOS checks ownership on durable writes and reuses completed checkpoints. A step in flight on both workers can still perform the same external write twice. Enforce `StepContext.idempotencyKey` downstream, including concurrent requests, as described under [the crash window](#the-crash-window).
+
+**Primary failover.** Point `systemDatabaseUrl` at the CloudNativePG `-rw` service and set `connect_timeout=5` in the URL. Budget connections across all replicas, leaving capacity for DBOS background tasks and administration. For a caller-owned `pg.Pool`, start with `max: 12`, `connectionTimeoutMillis: 5000`, `keepAlive: true`, `keepAliveInitialDelayMillis: 5000` and an idle connection error listener. The layer guards unhandled pool errors while open. Keep statement timeouts above normal checkpoint and migration times. A cancelled statement can fail the operation. DBOS retries transient connection failures with backoff, and the fleet retries on the next heartbeat. Retry application I/O separately using idempotent steps.
 
 **Deployment.** Keep one DBOS owner per process. Let the Effect scope close on termination before the orchestrator kills the process. Budget extra time beyond `shutdownTimeout` for database cleanup. Handles belong to their worker lifetime; retrieve them by ID after relaunch. Caller-supplied `systemDatabasePool` instances remain caller-owned. With restricted database roles, migrate separately using the matching DBOS SDK and set `runMigrations: false` for serving processes.
 
@@ -98,7 +122,18 @@ The drain timeout bounds graceful waiting, not process lifetime. A native DBOS s
 
 **Version changes.** A definition's `version` changes its registered name to `name@version`. Keep old definitions available until their pending workflows, queued jobs and schedules have drained. Do not assume changing `applicationVersion` migrates pending work. For an in-place control-flow change, enable `enablePatching: true` and branch on `yield* Durable.patch('add-validation-v2')` at the changed checkpoint. Old histories can follow the old branch. Once no unpatched run can replay, switch to `Durable.deprecatePatch` and the new branch; remove the marker only after all runs using the original patch have retired. Decode old and new wire formats during a schema transition. A patch marker does not transform persisted data.
 
-**Monitoring.** Configure `telemetry: { log: event => console.info(JSON.stringify(event)) }` in the third layer argument. Configure an OpenTelemetry provider before launch or pass its `tracer`; use `tracer: false` for logs only. The adapter records execution attempts, not skipped checkpoint reads. Step spans are children of workflow spans, and the Effect parent span carries the trace context. Events include workflow and step identifiers and status, not payloads. Do not put secrets in names or IDs. The application owns exporter shutdown and DBOS's own logger configuration.
+### Monitoring
+
+`onEvent` receives `enqueued` for adapter queue submissions, `started`, `completed` and `failed` for workflow execution attempts, `recovered` when the leader re-enqueues work, and `stepCompleted` for each executed attempt. Events carry `workflowId`, `workflowName`, optional `queue` and `executorId`. Recovery includes `previousExecutorId`. Step events include `stepId`, `stepName`, `durationMs`, `attempt` and `success`. Hooks run asynchronously outside the workflow. Keep them short. Failures are ignored, submissions can repeat and a process exit may lose events. Execution events can precede the database commit.
+
+For persisted state, run these effects outside workflows with a live `Client`.
+
+- `yield* Durable.listWorkflows({ status: 'SUCCESS', workflowName: 'find', queueName: 'lookups', startTime, endTime, limit: 100 })` accepts ISO timestamps and returns DBOS statuses without inputs or outputs. `durationMs` includes queue time and runs to completion or the current time.
+- `yield* Durable.queueDepth` returns `{ queue, enqueued, pending }` for nonempty queues.
+- `yield* Durable.listExecutors` returns worker IDs, versions, nodes, metadata, start and last-seen dates and `alive` by database time. Without the fleet table it returns an empty array.
+- `yield* Durable.listWorkflowSteps(id)` returns checkpoint IDs, names, timing, failure flags and child IDs.
+
+**Tracing.** Configure `telemetry: { log: event => console.info(JSON.stringify(event)) }` in the third layer argument. Configure an OpenTelemetry provider before launch or pass its `tracer`; use `tracer: false` for logs only. The adapter records execution attempts, not skipped checkpoint reads. Step spans are children of workflow spans, and the Effect parent span carries the trace context. Events include workflow and step identifiers and status, not payloads. Do not put secrets in names or IDs. The application owns exporter shutdown and DBOS's own logger configuration.
 
 **PGlite.** Pin DBOS **5.3.0**. DBOS 5.7.0 can stall on the single session because a background lock holds a connection. PGlite uses a private Unix socket and one pool connection with LISTEN/NOTIFY disabled. A hard kill can leave a temporary socket directory; a restart uses a fresh one. `pglite({ …, pglite: options })` passes `options` to `PGlite.create`: a `bun build --compile` binary, which has no PGlite files on disk, supplies `pgliteWasmModule`, `initdbWasmModule` and `fsBundle` there. Do not use a shared PGlite directory across replicas.
 
@@ -112,6 +147,8 @@ The v1 public surface is the ESM exports of `effect-dbos` and `effect-dbos/pglit
 | Node 24 | DBOS 5.3.0, 5.7.0 | DBOS 5.3.0 |
 
 Build with `bun run build` before exercising the compiled exports. `bun run check` covers type inference and invalid usage. Run `bun run test:integration` or `bun run test:node` for the corresponding runtime. Without an environment override the harness uses PGlite. For PostgreSQL set `EFFECT_DBOS_TEST_URL` to a **disposable test database**, never production. The role needs permission to create schemas and terminate its own backends. The harness kills its worker processes, terminates a blocked connection and drops the generated schema afterward.
+
+Run `EFFECT_DBOS_TEST_URL=postgres://localhost/test bun run test:postgres` for verification plus the three-process fleet suite. Use `node test/fleet.ts` with the same variable for Node. Run `bun run test:failover` as an unprivileged user with PostgreSQL 17 `initdb`, `postgres` and `pg_ctl` on `PATH`. It creates a private temporary cluster on a free loopback port, stops it immediately during a step, then restarts and removes it. It ignores `EFFECT_DBOS_TEST_URL`.
 
 `bun run bench` and `bun run bench:node` measure a cold recovery and 40 one-step workflows at concurrency four. The JSON output includes throughput, baseline RSS, and sampled peak RSS and heap usage. These are smoke benchmarks, not capacity guarantees. Measure your actual payloads, database latency and concurrency before sizing production workers.
 

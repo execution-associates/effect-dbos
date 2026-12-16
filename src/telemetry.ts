@@ -1,6 +1,7 @@
 import { DBOS } from '@dbos-inc/dbos-sdk'
 import { context, isSpanContextValid, SpanStatusCode, trace, TraceFlags, type Context as TraceContext, type Tracer } from '@opentelemetry/api'
 import { Context, Tracer as EffectTracer } from 'effect'
+import { runningQueue, runWithTopContext } from './sdk.js'
 
 /** One execution attempt, not a checkpoint read. No inputs, outputs or exception details. */
 export interface TelemetryEvent {
@@ -21,7 +22,26 @@ export interface Telemetry {
   readonly log?: (event: TelemetryEvent) => void
 }
 
+export type LifecycleEvent = {
+  readonly workflowId: string
+  readonly workflowName: string
+  readonly queue?: string
+  readonly executorId: string
+} & (
+  | { readonly type: 'enqueued' | 'started' | 'completed' | 'failed' }
+  | { readonly type: 'recovered', readonly previousExecutorId: string }
+  | { readonly type: 'stepCompleted', readonly stepName: string, readonly stepId: number,
+      readonly durationMs: number, readonly attempt: number, readonly success: boolean }
+)
+export type LifecycleHook = (event: LifecycleEvent) => void | Promise<void>
+
+export function notify(hook: LifecycleHook, event: LifecycleEvent) {
+  // Drop the workflow context so observers cannot consume checkpoint IDs.
+  setImmediate(() => { void runWithTopContext({}, async () => hook(event)).catch(() => {}) })
+}
+
 interface Observation {
+  readonly hook?: LifecycleHook
   readonly tracer: Tracer | false
   readonly log?: Telemetry['log']
   readonly workflowName?: string
@@ -32,10 +52,10 @@ const observation = Context.Reference<Observation | undefined>('effect-dbos/Obse
   defaultValue: () => undefined,
 })
 
-export function withTelemetry<R>(services: Context.Context<R>, options?: Telemetry): Context.Context<R> {
-  return options ? Context.add(services, observation, {
-    tracer: options.tracer ?? trace.getTracer('effect-dbos'),
-    log: options.log,
+export function withTelemetry<R>(services: Context.Context<R>, options?: Telemetry, hook?: LifecycleHook): Context.Context<R> {
+  return options || hook ? Context.add(services, observation, {
+    tracer: options ? options.tracer ?? trace.getTracer('effect-dbos') : false,
+    log: options?.log, hook,
   }) : services
 }
 
@@ -81,6 +101,9 @@ export async function observe<R, A>(
     ...(active && sc ? { traceId: sc.traceId, spanId: sc.spanId } : {}),
   }))
 
+  const info = settings.hook && { workflowId, workflowName, executorId: DBOS.executorID, queue: runningQueue(workflowId) }
+  const start = info ? performance.now() : 0
+  if (info && settings.hook && kind === 'workflow') notify(settings.hook, { ...info, type: 'started' })
   log('started')
   let succeeded = false
   try {
@@ -95,6 +118,10 @@ export async function observe<R, A>(
     return result
   } finally {
     const status = succeeded ? 'success' : 'error'
+    if (info && settings.hook) notify(settings.hook, kind === 'workflow'
+      ? { ...info, type: succeeded ? 'completed' : 'failed' }
+      : { ...info, type: 'stepCompleted', stepName: name, stepId: stepId!, success: succeeded,
+          durationMs: performance.now() - start, attempt: DBOS.stepStatus?.currentAttempt ?? 1 })
     log(status)
     if (span) {
       emit(() => span.setAttribute('dbos.status', status))
