@@ -90,3 +90,8 @@ jobs:
         if: matrix.database == 'postgres'
         run: echo 'EFFECT_DBOS_TEST_URL=postgresql://postgres:postgres@127.0.0.1:5432/postgres' >> "$GITHUB_ENV"
       - run: ${{ matrix.runtime }} test/integration.ts
+      - name: Parallel branches through repeated kills
+        run: ${{ matrix.runtime }} test/parallel.ts
+      - name: Multi-worker recovery, schedules and queue limits
+        if: matrix.database == 'postgres'
+        run: ${{ matrix.runtime }} test/fleet.ts

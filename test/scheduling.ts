@@ -33,13 +33,22 @@ const recurring = Durable.schedule('scheduling-recurring', {
   execute: ({ scheduledDate, context }) => Effect.succeed(scheduledDate.getTime() - context.getTime()),
 })
 
-export const schedulingQueues = [serial] as const
+const partitioned = Durable.queue('partitioned', { partitionConcurrency: 1, minPollingIntervalMs: 50 })
+export const schedulingQueues = [serial, partitioned] as const
 export const schedulingWorkflows = [queued, recurring] as const
 
 export function scheduling() {
   return Effect.gen(function* () {
+    const missing = yield* Effect.result(queued.start(0, { queue: partitioned.name }))
+    assert(Result.isFailure(missing))
+    const partition = yield* queued.start(0, { queue: partitioned.name, partitionKey: 'example', priority: 4 })
+    assert.equal(yield* partition.result, 0)
+    assert.equal((yield* partition.status).queuePartitionKey, 'example')
+    assert.equal((yield* partition.status).priority, 4)
     const jobs = yield* Effect.forEach([1, 2, 3], n =>
       queued.start(n, { id: `scheduling-job-${n}`, queue: serial.name }))
+    const depth = (yield* Durable.queueDepth).find(row => row.queue === serial.name)
+    assert(depth && depth.enqueued > 0 && depth.pending <= 1)
     const results = yield* Effect.forEach(jobs, job => job.result, { concurrency: 3 })
     assert.deepEqual(results, [2, 4, 6])
     const claims = yield* Effect.forEach(jobs, job => Effect.gen(function* () {

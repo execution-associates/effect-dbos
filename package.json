@@ -1,6 +1,6 @@
 {
   "name": "effect-dbos",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Typed, durable Effect workflows on DBOS with PostgreSQL or embedded PGlite",
   "license": "MIT",
   "author": "Execution Associates",
@@ -39,6 +39,8 @@
     "check": "tsc --noEmit",
     "test": "bun test",
     "test:integration": "bun test/integration.ts",
+    "test:postgres": "test -n \"$EFFECT_DBOS_TEST_URL\" && bun run verify && bun test/fleet.ts",
+    "test:failover": "bun run build && bun test/failover.ts",
     "test:node": "node test/integration.ts",
     "verify": "bun run build && bun run check && bun test",
     "bench": "bun test/bench.ts",

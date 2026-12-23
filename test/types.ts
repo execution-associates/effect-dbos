@@ -18,6 +18,19 @@ const typed: Layer.Layer<Durable.Client, Durable.DurableError, Store> = live
 const program = Effect.flatMap(lookup.start('key'), h => h.result)
 const checked: Effect.Effect<number, Missing | Durable.DurableError, Durable.Client> = program
 
+// Branches keep their own results, and their errors and services add up.
+const branches: Effect.Effect<[number, string], Missing | Durable.DurableError, Store> = Durable.all([
+  Durable.step('read', Effect.gen(function* () {
+    const store = yield* Store
+    if (!store) return yield* Effect.fail(new Missing({ key: '' }))
+    return store.read('key')
+  }), { success: Schema.Number, error: Missing }),
+  Durable.uuid,
+], { concurrency: 2 })
+const each: Effect.Effect<number[], Durable.DurableError> = Durable.forEach(new Set([1, 2]), n => Effect.succeed(n))
+// @ts-expect-error a branch's domain error stays in the type
+const lost: Effect.Effect<[number], Durable.DurableError> = Durable.all([Effect.fail('domain')])
+
 // StepContext is supplied by the adapter, not by the caller of the step.
 const key: Effect.Effect<string, Durable.DurableError> = Durable.step('key',
   Effect.map(Durable.StepContext, context => context.idempotencyKey),

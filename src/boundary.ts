@@ -1,5 +1,6 @@
 import { Error as SDK } from '@dbos-inc/dbos-sdk'
 import { Cause, type Context, Data, Effect, Exit, Predicate, Result, Schema } from 'effect'
+import { enter, scope } from './scope.js'
 
 type Details = { readonly operation: string; readonly cause: unknown }
 
@@ -41,7 +42,7 @@ export type DurableError = InstanceType<(typeof classes)[keyof typeof classes]>
 /** Runtime base for `instanceof`; construct one of the tagged subclasses. */
 export const DurableError = DurableFailure as abstract new (details: Details) => DurableError
 
-function isDurableError(value: unknown): value is DurableError {
+export function isDurableError(value: unknown): value is DurableError {
   return value instanceof DurableError
 }
 
@@ -131,7 +132,9 @@ export function classify(operation: string, cause: unknown): DurableError {
 
 type Run<A> = (signal: AbortSignal) => Promise<A>
 export const attempt = <A>(operation: string, run: Run<A>) =>
-  Effect.tryPromise({ try: run, catch: cause => classify(operation, cause) })
+  Effect.flatMap(scope, store => Effect.tryPromise({
+    try: signal => enter(() => run(signal), store), catch: cause => classify(operation, cause),
+  }))
 
 export type Codec<A> = Schema.Codec<A, unknown>
 export interface Output<A, E> {
@@ -156,15 +159,16 @@ export function wire<A>(schema: Codec<A>) {
 
 // DBOS parks executions on these native exceptions. Wrapping them before
 // returning to the executor would record a terminal failure instead.
-function toSDK(error: DurableError): Error {
+export function parked(error: DurableError): Error | undefined {
   const { cause } = error
   if (cause instanceof SDK.DBOSError && (
     (error instanceof WorkflowCancelled && cause.dbosErrorCode === 24) ||
     (error instanceof WorkflowConflict && cause.dbosErrorCode === 5) ||
     (error instanceof RuntimeError && error.kind === 'runtime' && cause.dbosErrorCode === 38) // SDK 5.7 suspension
   )) return cause
-  return error
 }
+
+const toSDK = (error: DurableError): Error => parked(error) ?? error
 
 function interrupted(operation: string, signal?: AbortSignal): Error {
   const reason: unknown = signal?.reason
@@ -195,8 +199,8 @@ export function boundary<A, E>({ success, error }: Output<A, E>) {
       })
     },
     read(operation: string, run: Run<unknown>): Effect.Effect<A, E | DurableError> {
-      return Effect.tryPromise({
-        try: async signal => value.decode(await run(signal), operation),
+      return Effect.flatMap(scope, store => Effect.tryPromise({
+        try: async signal => value.decode(await enter(() => run(signal), store), operation),
         catch: cause => {
           const last = finalAttempt(cause)
           if (Predicate.isObject(last) && Object.hasOwn(last, 'effectDbosFailureV1')) {
@@ -205,7 +209,7 @@ export function boundary<A, E>({ success, error }: Output<A, E>) {
           }
           return classify(operation, cause)
         },
-      })
+      }))
     },
   }
 }
