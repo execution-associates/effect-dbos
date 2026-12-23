@@ -130,7 +130,25 @@ async function worker(dir: string, mode: string, schema: string, killAt: number)
     ])),
   })
 
+  const redone: string[] = []
+  const rework = Durable.workflow('rework', {
+    input: Schema.Void, success: Schema.Array(Schema.String),
+    execute: () => Durable.forEach(['a', 'b', 'c'], label => Effect.gen(function* () {
+      for (const i of [1, 2]) {
+        yield* Durable.step(`${label}${i}`, Effect.sync(() => { redone.push(`${label}${i}`) }), { success: Schema.Void })
+      }
+      return label
+    })),
+  })
+
   const cases = Effect.gen(function* () {
+    const again = yield* rework.start(undefined)
+    yield* again.result
+    const cut = (yield* Durable.listWorkflowSteps(again.id)).find(step => step.name === 'b2')!
+    redone.length = 0
+    yield* Effect.promise(() => DBOS.rewindWorkflow(again.id, { startStep: cut.stepId }))
+    assert.deepEqual(yield* again.result, ['a', 'b', 'c'])
+    assert.deepEqual(redone.sort(), ['b2', 'c1', 'c2'], 'branches before the step are kept, those after it rerun')
     const failed = yield* Effect.result((yield* failing.start(undefined)).result)
     assert(Result.isFailure(failed) && failed.failure === 'branch 1', 'first failure by position')
     assert.deepEqual(settled.sort(), ['0', '1', '2'], 'every branch ran to its end')
@@ -154,7 +172,7 @@ async function worker(dir: string, mode: string, schema: string, killAt: number)
     yield* Effect.sleep('300 millis')
     assert.equal((yield* stopped.status).status, 'CANCELLED')
   })
-  const workflows = [mixed, child, naive, failing, bounded, full, reshaped, blocked]
+  const workflows = [mixed, child, naive, failing, bounded, full, reshaped, blocked, rework]
   const live = url
     ? Durable.layer({ name: 'parallel', applicationVersion: '1', executorID: 'one', systemDatabaseUrl: url,
         systemDatabaseSchemaName: schema }, workflows, { shutdownTimeout: 50 })

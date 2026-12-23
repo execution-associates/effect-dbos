@@ -63,8 +63,27 @@ Declare workflows before launch so DBOS can recover them. Provide application de
 - `workflow.start(input, { id, queue, timeout })` submits work. The options are optional. Omit `id` to generate a new ID. A repeated ID can return the original result. `workflow.get(id)` verifies the registered workflow name before decoding a stored result.
 - `yield* handle.result` waits for completion. `handle.wait(duration)` bounds the caller's wait. Interrupting a wait does not cancel persisted work. `handle.cancel`, `handle.resume` and `handle.status` are effects. For control by ID, use `const client = yield* Durable.Client` and `yield* client.get(id)`.
 - Inside a workflow, `yield* Durable.child(definition, input, options)` starts a durable child and returns its decoded result. For time, randomness and timers use `yield* Durable.now` (epoch milliseconds), `yield* Durable.uuid`, `yield* Durable.workflowId` and `yield* Durable.sleep('2 seconds')`.
-- Keep checkpoint order deterministic and sequential **within** a workflow. Run independent workflows concurrently. Put I/O and nondeterminism inside lazy step bodies. Work performed while constructing the effect runs again on replay.
+- Keep checkpoint order deterministic **within** a workflow. Use `Durable.all` or `Durable.forEach` for [parallel branches](#parallel-branches), never plain `Effect.all` with concurrency. Run independent workflows concurrently. Put I/O and nondeterminism inside lazy step bodies. Work performed while constructing the effect runs again on replay.
 - `Durable.step(name, effect, { success, error, retry, timeout })` uses DBOS retry policy. For example, `retry: { maxAttempts: 3, intervalSeconds: 1, backoffRate: 2 }` limits attempts with exponential backoff. The timeout applies per attempt. Avoid layering an independent `Effect.retry` on top unless the multiplied attempt count is deliberate.
+
+### Parallel branches
+
+```ts
+const [user, orders] = yield* Durable.all([
+  Effect.flatMap(fetchUser, cleanUser), // two steps, one branch
+  fetchOrders,
+], { concurrency: 4 })
+const pages = yield* Durable.forEach(urls, url => fetchPage(url), { concurrency: 8 })
+```
+
+DBOS numbers checkpoints in the order they start. With plain `Effect.all`, that order depends on which branch is faster, so a recovered workflow can fail, repeat finished steps or hand one branch another's result. `Durable.all` and `Durable.forEach` give each branch its own block of checkpoint IDs. Any durable operation works inside a branch, including sleeps, messages, child workflows and nested branches.
+
+- Every branch runs to its end, even after another fails. The result is then the first failure by position, not by time. Cancellation still stops all of them.
+- `concurrency` limits the branches running at once. The default is all of them.
+- `stepsPerBranch` is the size of a branch's block: 100,000 IDs, or 1,000 inside another branch. Exceeding it is a `RuntimeError`. Waiting for a child uses about two IDs every five seconds, so raise it for a long wait in a nested branch.
+- The number of branches and `stepsPerBranch` are recorded. Changing either under a pending workflow is a `ReplayError`, so derive the list from input or a step's result, and use `Durable.patch` for a code change.
+- Two branches must not `receive` on the same topic. Which one gets a message would be a race.
+- DBOS forks and rewinds at a checkpoint ID. Going back to a step in one branch keeps the branches before it and reruns the ones after it, finished or not.
 
 ### The crash window
 
@@ -146,7 +165,7 @@ The v1 public surface is the ESM exports of `effect-dbos` and `effect-dbos/pglit
 | Bun 1.4.5 | DBOS 5.3.0, 5.7.0 | DBOS 5.3.0 |
 | Node 24 | DBOS 5.3.0, 5.7.0 | DBOS 5.3.0 |
 
-Build with `bun run build` before exercising the compiled exports. `bun run check` covers type inference and invalid usage. Run `bun run test:integration` or `bun run test:node` for the corresponding runtime. Without an environment override the harness uses PGlite. For PostgreSQL set `EFFECT_DBOS_TEST_URL` to a **disposable test database**, never production. The role needs permission to create schemas and terminate its own backends. The harness kills its worker processes, terminates a blocked connection and drops the generated schema afterward.
+Build with `bun run build` before exercising the compiled exports. `bun run check` covers type inference and invalid usage. Run `bun run test:integration` or `bun run test:node` for the corresponding runtime, and `bun test/parallel.ts` or `node test/parallel.ts` to kill and recover parallel branches. Without an environment override the harness uses PGlite. For PostgreSQL set `EFFECT_DBOS_TEST_URL` to a **disposable test database**, never production. The role needs permission to create schemas and terminate its own backends. The harness kills its worker processes, terminates a blocked connection and drops the generated schema afterward.
 
 Run `EFFECT_DBOS_TEST_URL=postgres://localhost/test bun run test:postgres` for verification plus the three-process fleet suite. Use `node test/fleet.ts` with the same variable for Node. Run `bun run test:failover` as an unprivileged user with PostgreSQL 17 `initdb`, `postgres` and `pg_ctl` on `PATH`. It creates a private temporary cluster on a free loopback port, stops it immediately during a step, then restarts and removes it. It ignores `EFFECT_DBOS_TEST_URL`.
 
