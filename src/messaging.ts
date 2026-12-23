@@ -4,6 +4,7 @@ import {
   attempt, classify, type Codec, type DurableError, RuntimeError, SerializationError, wire, WorkflowTimeout,
 } from './boundary.js'
 import { Client, inWorkflow } from './durable.js'
+import { enter, inScope, scope } from './scope.js'
 
 // DBOS reserves null for a timed-out wait and a sentinel for end of stream.
 // Never pass a user payload directly, even when its codec is non-nullable.
@@ -38,11 +39,12 @@ function clientOperation<A>(operation: string, run: (signal: AbortSignal, shutdo
   return Effect.gen(function* () {
     const client = yield* Client
     yield* client.ensureOpen
-    if (DBOS.isWithinWorkflow() && !DBOS.isInWorkflow()) {
+    if (yield* inScope(() => DBOS.isWithinWorkflow() && !DBOS.isInWorkflow())) {
       return yield* Effect.fail(new RuntimeError({ operation, cause: 'Not allowed inside a step or transaction' }))
     }
+    const store = yield* scope
     return yield* Effect.tryPromise({
-      try: signal => run(signal, client.signal),
+      try: signal => enter(() => run(signal, client.signal), store),
       catch: cause => classify(operation, cause),
     })
   })
@@ -121,7 +123,7 @@ export function readStream<A>(id: string, key: string, codec: Codec<A>, options?
   return Stream.unwrap(Effect.gen(function* () {
     const client = yield* Client
     yield* client.ensureOpen
-    if (DBOS.isWithinWorkflow()) {
+    if (yield* inScope(() => DBOS.isWithinWorkflow())) {
       return yield* Effect.fail(new RuntimeError({ operation: 'readStream', cause: 'Requires an external consumer' }))
     }
     let offset = options?.offset ?? 0

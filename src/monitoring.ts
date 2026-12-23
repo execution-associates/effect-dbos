@@ -2,13 +2,14 @@ import { DBOS, type GetWorkflowsInput } from '@dbos-inc/dbos-sdk'
 import { Effect, type Schema } from 'effect'
 import { attempt, RuntimeError } from './boundary.js'
 import { Client } from './durable.js'
+import { inScope } from './scope.js'
 import { database, runWithAbortableDbRetries, withDbRetry } from './sdk.js'
 
 function read<A>(operation: string, run: () => Promise<A>) {
   return Effect.gen(function* () {
     const client = yield* Client
     yield* client.ensureOpen
-    if (DBOS.isWithinWorkflow()) return yield* Effect.fail(new RuntimeError({ operation, cause: 'External readers only' }))
+    if (yield* inScope(() => DBOS.isWithinWorkflow())) return yield* Effect.fail(new RuntimeError({ operation, cause: 'External readers only' }))
     return yield* attempt(operation, signal => runWithAbortableDbRetries(AbortSignal.any([signal, client.signal]), run))
   })
 }

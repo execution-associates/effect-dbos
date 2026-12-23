@@ -7,6 +7,7 @@ import {
   wire, WorkflowCancelled, WorkflowConflict, WorkflowNotFound, WorkflowTimeout,
 } from './boundary.js'
 import { type Queue, registerQueues } from './scheduling.js'
+import { inScope, withScope } from './scope.js'
 import { registerFleet, type FleetOptions } from './fleet.js'
 import { notify, type LifecycleHook, observe, type Telemetry, withTelemetry } from './telemetry.js'
 
@@ -21,14 +22,14 @@ function milliseconds(duration: Duration.Input, minimum = 0, maximum = Number.MA
 }
 
 export function inWorkflow<A, E, R>(operation: string, run: () => Effect.Effect<A, E, R>) {
-  return Effect.suspend((): Effect.Effect<A, E | DurableError, R> => DBOS.isInWorkflow()
+  return Effect.flatMap(inScope(() => DBOS.isInWorkflow()), (inside): Effect.Effect<A, E | DurableError, R> => inside
     ? run()
     : Effect.fail(new RuntimeError({ operation, cause: 'Requires a workflow body, outside any step' })))
 }
 
 export const now = inWorkflow('now', () => attempt('now', () => DBOS.now()))
 export const uuid = inWorkflow('uuid', () => attempt('uuid', () => DBOS.randomUUID()))
-export const workflowId = inWorkflow('workflowId', () => Effect.succeed(DBOS.workflowID!))
+export const workflowId = inWorkflow('workflowId', () => inScope(() => DBOS.workflowID!))
 
 export function sleep(duration: Duration.Input): Effect.Effect<void, DurableError> {
   return inWorkflow('sleep', () => attempt('sleep', () => DBOS.sleep(milliseconds(duration))))
@@ -101,7 +102,7 @@ export function step<A, E = never, R = never>(
           return key ??= createHash('sha256').update(JSON.stringify([workflowId, stepId])).digest('hex')
         },
       })
-      return observe('step', name, context, ctx => output.run(body, ctx, AbortSignal.any(signals), name))
+      return observe('step', name, withScope(context), ctx => output.run(body, ctx, AbortSignal.any(signals), name))
     }), stepConfig(name, options)))))
 }
 
@@ -218,9 +219,9 @@ export function workflow<I, A, E = never, R = never>(name: string, config: Outpu
       ...control(id, client), result,
       wait: duration => Effect.flatMap(Effect.try({
         try: () => milliseconds(duration, 0, maxTimer), catch: cause => classify('wait', cause),
-      }), ms => DBOS.isInWorkflow() ? read(ms) : Effect.timeoutOrElse(result, {
-        duration: ms, orElse: () => Effect.fail(timedOut(id)),
-      })),
+      }), ms => Effect.flatMap(inScope(() => DBOS.isInWorkflow()), inside => inside
+        ? read(ms)
+        : Effect.timeoutOrElse(result, { duration: ms, orElse: () => Effect.fail(timedOut(id)) }))),
     }
   }
   const definition: Workflow<I, A, E, Exclude<R, Client>> = {
@@ -228,7 +229,7 @@ export function workflow<I, A, E = never, R = never>(name: string, config: Outpu
     register: (context, client) => {
       if (!name.trim() || config.version?.trim() === '') throw new RangeError('Expected a nonempty workflow name and version')
       return DBOS.registerWorkflow(async (raw: Schema.Json | Date, scheduleContext?: Schema.Json) =>
-        Context.get(context, Run)(signal => observe('workflow', registered, context, ctx => {
+        Context.get(context, Run)(signal => observe('workflow', registered, withScope(context), ctx => {
           const value = input.decode(raw instanceof Date
             ? { scheduledDate: raw.toISOString(), context: scheduleContext }
             : raw)
@@ -289,7 +290,7 @@ function worker(options: WorkerOptions) {
   const runners = new Map<Definition<unknown>, Runner>()
   const active = new Set<{ id: string, controller: AbortController, promise: Promise<Schema.Json> }>()
   let draining = false
-  const ensureOpen = Effect.suspend(() => closed.signal.aborted || (draining && !DBOS.isWithinWorkflow())
+  const ensureOpen = Effect.flatMap(inScope(() => DBOS.isWithinWorkflow()), within => closed.signal.aborted || (draining && !within)
     ? Effect.fail(new RuntimeError({ operation: 'worker', cause: 'Worker scope is closed' }))
     : Effect.void)
   const client: typeof Client.Service = Client.of({

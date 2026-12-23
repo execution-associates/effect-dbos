@@ -1,5 +1,5 @@
 import { getExecutor } from '@dbos-inc/dbos-sdk/internal/dbos'
-export { runWithAbortableDbRetries, runWithTopContext } from '@dbos-inc/dbos-sdk/internal/context'
+export { getCurrentContextStore, runWithAbortableDbRetries, runWithTopContext } from '@dbos-inc/dbos-sdk/internal/context'
 export { withDbRetry } from '@dbos-inc/dbos-sdk/internal/system_database'
 
 // Both pinned peers expose the executor on this SDK subpath. Keep access to
